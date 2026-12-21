@@ -50,7 +50,7 @@ class PlanarPoly {
 public:
     // Cap coefficient magnitude for derived inequalities to prevent blowup
     static constexpr int64_t kMaxCoeff = 1024;
-    static constexpr size_t kMaxInequalities = 32;
+    static constexpr size_t kMaxInequalities = 16;
 
     PlanarPoly() = default;
 

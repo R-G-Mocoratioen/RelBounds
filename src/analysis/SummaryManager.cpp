@@ -168,6 +168,14 @@ FunctionSummary SummaryManager::summarizeFunction(const IRFunction& fn) const {
     }
     sum.numInterfaceSlots = static_cast<size_t>(nextSlot);
 
+    // Fast path: if function returns void and modifies zero ref/container-size params,
+    // it has no relational output effects to summarize (avoid redundant full fixpoint on giant void functions!)
+    bool hasAnyOutput = (sum.retSlot >= 0) || !sum.paramOutSlot.empty();
+    if (!hasAnyOutput && fn.blocks.size() > 25) {
+        sum.reachableExit = true;
+        return sum;
+    }
+
     // 2. Run intraprocedural FixpointEngine with current summaries for callees
     FixpointEngine engine(cfg_);
     auto res = engine.analyze(fn, entryState.get(), makeCallTransfer());

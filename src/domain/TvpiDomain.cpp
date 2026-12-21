@@ -178,7 +178,7 @@ void TvpiDomain::close() {
     if (vars.size() <= 2) return;
 
     // Build adjacency list of variables connected by pairs_
-    constexpr int kMaxClosureRounds = 4;
+    constexpr int kMaxClosureRounds = 2;
     for (int round = 0; round < kMaxClosureRounds; ++round) {
         bool anyChanged = false;
         std::unordered_map<VarId, std::vector<VarId>> adj;

@@ -118,10 +118,14 @@ void ContainerModel::emitConstruct(IRFunction& fn, BasicBlock& bb, const SourceL
     }
 
     if (g.kind == ContainerKind::StdVector || g.kind == ContainerKind::StdString) {
-        LinExpr sz = initialSize.value_or(LinExpr(0));
-        bb.stmts.push_back(Stmt{loc, AssignLinearStmt{g.sizeVar, sz}});
-        // size >= 0
-        bb.stmts.push_back(Stmt{loc, AssumeStmt{Condition{LinExpr::var(g.sizeVar), CmpOp::GE, std::nullopt}}});
+        if (initialSize) {
+            bb.stmts.push_back(Stmt{loc, AssignLinearStmt{g.sizeVar, *initialSize}});
+            bb.stmts.push_back(Stmt{loc, AssumeStmt{Condition{LinExpr::var(g.sizeVar), CmpOp::GE, std::nullopt}}});
+        } else {
+            // Unknown initial size (e.g. returned from function call or unmodeled constructor):
+            // soundly initialize to [0, +inf], NEVER 0!
+            bb.stmts.push_back(Stmt{loc, AssignRangeStmt{g.sizeVar, 0, std::nullopt}});
+        }
     } else if (g.kind == ContainerKind::RawArray || g.kind == ContainerKind::StdArray ||
                g.kind == ContainerKind::StdSpan || g.kind == ContainerKind::StdStringView) {
         if (initialSize) {

@@ -127,10 +127,8 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
     worklist.push_back(fn.entryBlock);
     inQueue[fn.entryBlock] = true;
 
-    std::unordered_set<uint32_t> recordedFirstReach;
-
     int totalSteps = 0;
-    const int maxTotalSteps = static_cast<int>(numBlocks) * cfg_.maxIterations + 64;
+    const int maxTotalSteps = std::min(static_cast<int>(numBlocks) * 24 + 64, 1500);
 
     while (!worklist.empty() && totalSteps < maxTotalSteps) {
         BlockId bid = worklist.front();
@@ -148,13 +146,6 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
             auto cur = stPtr->clone();
             for (const auto& st : bb.stmts) {
                 if (cur->isBottom()) break;
-                if (const auto* chk = std::get_if<CheckBoundsStmt>(&st.payload)) {
-                    // Record first un-widened reach state for definite first-iter OOB detection
-                    if (recordedFirstReach.find(chk->checkId) == recordedFirstReach.end()) {
-                        recordedFirstReach.insert(chk->checkId);
-                        result.firstReachCheckStates[chk->checkId] = cur->clone();
-                    }
-                }
                 applyStmt(*cur, st, fn, callTransfer);
             }
             if (!cur->isBottom()) {
@@ -219,7 +210,8 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
     }
 
     // Descending narrowing rounds to tighten over-widened loop bounds
-    for (int round = 0; round < cfg_.narrowRounds; ++round) {
+    int effNarrowRounds = (numBlocks > 40) ? std::min(cfg_.narrowRounds, 1) : cfg_.narrowRounds;
+    for (int round = 0; round < effNarrowRounds; ++round) {
         std::vector<PartitionMap> nextIn(numBlocks);
         nextIn[fn.entryBlock].clear();
         for (const auto& [k, s] : inStates[fn.entryBlock]) {
@@ -278,6 +270,94 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
                 }
                 applyStmt(*cur, st, fn, callTransfer);
             }
+        }
+    }
+
+    // Sound Post-Fixpoint Must-Reach Iteration-0 Analysis:
+    // For each loop header H, take the CONVERGED state arriving from non-back-edge predecessors,
+    // enter H's true (body) branch, and follow ONLY deterministic (single feasible successor)
+    // blocks inside the loop body. Checks reached along this must-execute iter-0 path are
+    // guaranteed to execute with this state whenever the loop runs at least once.
+    for (BlockId hdr = 0; hdr < static_cast<BlockId>(numBlocks); ++hdr) {
+        if (!fn.blocks[hdr].isLoopHeader) continue;
+        // Gather converged pre-header state from all non-back-edge predecessors of hdr
+        auto preSt = makeDomain(cfg_.domainKind);
+        preSt->setBottom();
+        for (BlockId p = 0; p < static_cast<BlockId>(numBlocks); ++p) {
+            if (!result.blockEntryStates[p] || result.blockEntryStates[p]->isBottom()) continue;
+            for (const auto& e : fn.blocks[p].succs) {
+                if (e.target != hdr || e.isBackEdge) continue;
+                auto tmp = result.blockEntryStates[p]->clone();
+                for (const auto& st : fn.blocks[p].stmts) {
+                    if (tmp->isBottom()) break;
+                    applyStmt(*tmp, st, fn, callTransfer);
+                }
+                if (e.guard && !tmp->isBottom()) tmp->assume(*e.guard);
+                if (!tmp->isBottom()) preSt->joinWith(*tmp);
+            }
+        }
+        if (preSt->isBottom()) continue;
+
+        // Execute header statements, then enter the true (loop body) edge ONLY
+        for (const auto& st : fn.blocks[hdr].stmts) {
+            if (preSt->isBottom()) break;
+            applyStmt(*preSt, st, fn, callTransfer);
+        }
+        if (preSt->isBottom()) continue;
+
+        BlockId bodyStart = kInvalidBlock;
+        std::unique_ptr<AbstractDomain> cur;
+        for (const auto& e : fn.blocks[hdr].succs) {
+            if (e.isTrueBranch && !e.isBackEdge && e.target != hdr) {
+                auto cand = preSt->clone();
+                if (e.guard) cand->assume(*e.guard);
+                if (!cand->isBottom()) {
+                    bodyStart = e.target;
+                    cur = std::move(cand);
+                    break;
+                }
+            }
+        }
+        if (bodyStart == kInvalidBlock || !cur || cur->isBottom()) continue;
+
+        // Follow deterministic single-feasible-successor chain within this loop body
+        std::unordered_set<BlockId> seen = {hdr};
+        BlockId b = bodyStart;
+        int steps = 0;
+        while (b != kInvalidBlock && !seen.count(b) && steps < 16 && !cur->isBottom()) {
+            seen.insert(b);
+            ++steps;
+            const BasicBlock& bb = fn.blocks[b];
+            for (const auto& st : bb.stmts) {
+                if (cur->isBottom()) break;
+                if (const auto* chk = std::get_if<CheckBoundsStmt>(&st.payload)) {
+                    auto it = result.firstReachCheckStates.find(chk->checkId);
+                    if (it == result.firstReachCheckStates.end()) {
+                        result.firstReachCheckStates[chk->checkId] = cur->clone();
+                    } else {
+                        it->second->joinWith(*cur);
+                    }
+                }
+                applyStmt(*cur, st, fn, callTransfer);
+            }
+            if (cur->isBottom()) break;
+
+            // Advance ONLY if there is a UNIQUE feasible outgoing successor (no unmodeled branch!)
+            BlockId nextB = kInvalidBlock;
+            std::unique_ptr<AbstractDomain> nextSt;
+            int feasibleCount = 0;
+            for (const auto& e : bb.succs) {
+                auto cand = cur->clone();
+                if (e.guard) cand->assume(*e.guard);
+                if (!cand->isBottom()) {
+                    ++feasibleCount;
+                    nextB = e.isBackEdge ? kInvalidBlock : e.target;
+                    nextSt = std::move(cand);
+                }
+            }
+            if (feasibleCount != 1 || nextB == kInvalidBlock) break;
+            b = nextB;
+            cur = std::move(nextSt);
         }
     }
 

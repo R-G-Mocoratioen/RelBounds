@@ -105,7 +105,7 @@ std::optional<size_t> PackedTvpi::ensureCoClustered(const std::vector<VarId>& va
     return target;
 }
 
-void PackedTvpi::addPairConstraint(VarId u, VarId v, Int128 a, Int128 b, Int128 c) {
+void PackedTvpi::addPairConstraint(VarId u, VarId v, Int128 a, Int128 b, Int128 c, bool closeNow) {
     if (bottom_) return;
     if (u == v || a == 0 || b == 0) {
         TvpiDomain tmp;
@@ -134,8 +134,19 @@ void PackedTvpi::addPairConstraint(VarId u, VarId v, Int128 a, Int128 b, Int128 
         return;
     }
     clusters_[*cid].addPairConstraint(u, v, a, b, c);
-    clusters_[*cid].close();
+    if (closeNow) clusters_[*cid].close();
     if (clusters_[*cid].isBottom()) setBottom();
+}
+
+void PackedTvpi::closeAll() {
+    if (bottom_) return;
+    for (auto& cl : clusters_) {
+        cl.close();
+        if (cl.isBottom()) {
+            setBottom();
+            return;
+        }
+    }
 }
 
 PlanarPoly PackedTvpi::getPairPoly(VarId u, VarId v) const {
@@ -308,11 +319,12 @@ void PackedTvpi::joinWith(const AbstractDomain& other) {
         PlanarPoly pj = PlanarPoly::join(p1, p2);
         for (const auto& hp : pj.planes()) {
             if (hp.a != 0 && hp.b != 0) {
-                res.addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c);
+                res.addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c, /*closeNow=*/false);
             }
         }
     }
     res.repack();
+    res.closeAll();
     *this = std::move(res);
 }
 
@@ -331,12 +343,13 @@ void PackedTvpi::meetWith(const AbstractDomain& other) {
         for (const auto& [vp, poly] : cl.pairsMap()) {
             for (const auto& hp : poly.planes()) {
                 if (hp.a != 0 && hp.b != 0) {
-                    addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c);
+                    addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c, /*closeNow=*/false);
                     if (bottom_) return;
                 }
             }
         }
     }
+    closeAll();
 }
 
 void PackedTvpi::widenWith(const AbstractDomain& next,
@@ -395,12 +408,13 @@ void PackedTvpi::widenWith(const AbstractDomain& next,
             PlanarPoly pw = PlanarPoly::widen(pPrev, pNxt, thresholds);
             for (const auto& hp : pw.planes()) {
                 if (hp.a != 0 && hp.b != 0) {
-                    res.addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c);
+                    res.addPairConstraint(vp.u, vp.v, hp.a, hp.b, hp.c, /*closeNow=*/false);
                 }
             }
         }
     }
     res.repack();
+    res.closeAll();
     *this = std::move(res);
 }
 
@@ -598,7 +612,7 @@ void PackedTvpi::renameAndProject(const std::unordered_map<VarId, VarId>& mappin
             if (itU == mapping.end() || itV == mapping.end()) continue;
             for (const auto& hp : poly.planes()) {
                 if (hp.a != 0 && hp.b != 0) {
-                    res.addPairConstraint(itU->second, itV->second, hp.a, hp.b, hp.c);
+                    res.addPairConstraint(itU->second, itV->second, hp.a, hp.b, hp.c, /*closeNow=*/false);
                     if (res.bottom_) {
                         setBottom();
                         return;
@@ -608,6 +622,7 @@ void PackedTvpi::renameAndProject(const std::unordered_map<VarId, VarId>& mappin
         }
     }
     res.repack();
+    res.closeAll();
     *this = std::move(res);
 }
 

@@ -127,6 +127,13 @@ public:
         for (const ParmVarDecl* p : fd_->parameters()) {
             registerParam(p, entryBB);
         }
+        // Standard C++ main(int argc, char** argv): bind alloc(argv) == argc
+        if (fn_.name == "main" && fn_.params.size() >= 2 &&
+            fn_.params[0].containerKind == ContainerKind::None &&
+            fn_.params[1].ghostAlloc != kInvalidVar) {
+            entryBB.stmts.push_back(Stmt{fn_.loc, AssignLinearStmt{fn_.params[1].ghostAlloc, LinExpr::var(fn_.params[0].var)}});
+            entryBB.stmts.push_back(Stmt{fn_.loc, AssumeStmt{Condition{LinExpr::var(fn_.params[0].var) - LinExpr(1), CmpOp::GE, std::nullopt}}});
+        }
 
         // Translate CFGBlocks in BFS order starting from entryBlock so loop headers
         // and guards are translated before loop bodies (enabling aux expression reuse).
@@ -260,6 +267,18 @@ private:
                 g.innerLenVar = fn_.addVar("inner_len(" + vname + ")", VarKind::GhostLen,
                                            false, false, ck, id);
                 if (innerFixedLen) fn_.vars[g.innerLenVar].fixedLength = innerFixedLen;
+            }
+            // For global/file-scope constant arrays (not initialized via local DeclStmt),
+            // emit their known compile-time lengths at function entry!
+            if (const auto* varD = dyn_cast<VarDecl>(vd); varD && !varD->isLocalVarDeclOrParm()) {
+                BasicBlock& entryBB = fn_.blocks[fn_.entryBlock];
+                SourceLoc dloc = makeSourceLoc(sm_, lo_, vd->getLocation());
+                if (g.lenVar != kInvalidVar && fixedLen) {
+                    entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.lenVar, LinExpr(*fixedLen)}});
+                }
+                if (g.innerLenVar != kInvalidVar && innerFixedLen) {
+                    entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.innerLenVar, LinExpr(*innerFixedLen)}});
+                }
             }
         }
         return id;
@@ -1310,34 +1329,44 @@ private:
                 return;
             }
             // STL container / view constructor
-            if (init) {
-                const Expr* stripped = stripCasts(init);
-                if (const auto* cce = dyn_cast<CXXConstructExpr>(stripped)) {
-                    // Default constructor: vector<int> v;
-                    if (cce->getNumArgs() == 0) {
-                        ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(0));
+            if (!init) {
+                ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(0));
+                return;
+            }
+            const Expr* stripped = stripCasts(init);
+            if (const auto* cce = dyn_cast<CXXConstructExpr>(stripped)) {
+                // Default constructor: vector<int> v; (or 1 defaulted allocator arg)
+                bool isDefaultCtor = (cce->getNumArgs() == 0) ||
+                                     (cce->getNumArgs() == 1 && isa<CXXDefaultArgExpr>(cce->getArg(0)));
+                if (isDefaultCtor) {
+                    ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(0));
+                    return;
+                }
+                // Copy/view constructor from another container: span s(v) or vector b(a)
+                VarId otherC = extractContainerVar(cce->getArg(0));
+                if (otherC != kInvalidVar && fn_.containerGhosts.count(otherC)) {
+                    ContainerModel::emitConstruct(fn_, bb, loc, id, std::nullopt, true, otherC);
+                    return;
+                }
+                // Initializer list constructor: vector<int> v{1, 2, 3}
+                if (const auto* ilce = dyn_cast<CXXStdInitializerListExpr>(stripCasts(cce->getArg(0)))) {
+                    if (const auto* ile = dyn_cast<InitListExpr>(stripCasts(ilce->getSubExpr()))) {
+                        ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(static_cast<int64_t>(ile->getNumInits())));
                         return;
                     }
-                    // Copy/view constructor from another container: span s(v) or vector b(a)
-                    VarId otherC = extractContainerVar(cce->getArg(0));
-                    if (otherC != kInvalidVar && fn_.containerGhosts.count(otherC)) {
-                        ContainerModel::emitConstruct(fn_, bb, loc, id, std::nullopt, true, otherC);
-                        return;
-                    }
-                    // Initializer list constructor: vector<int> v{1, 2, 3}
-                    if (const auto* ilce = dyn_cast<CXXStdInitializerListExpr>(stripCasts(cce->getArg(0)))) {
-                        if (const auto* ile = dyn_cast<InitListExpr>(stripCasts(ilce->getSubExpr()))) {
-                            ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(static_cast<int64_t>(ile->getNumInits())));
-                            return;
-                        }
-                    }
-                    // Size constructor: vector<int> v(n) or vector<int> v(n, val)
+                }
+                // Size constructor: vector<int> v(n) or vector<int> v(n, val)
+                if (isIntegerLike(cce->getArg(0)->getType())) {
                     if (auto sz = evalExpr(cce->getArg(0), bb)) {
                         ContainerModel::emitConstruct(fn_, bb, loc, id, *sz);
                         // Check 2D vector constructor: vector<vector<int>> dp(n, vector<int>(m))
                         if (cce->getNumArgs() >= 2 && fn_.containerGhosts[id].innerLenVar != kInvalidVar) {
-                            if (const auto* innerCce = dyn_cast<CXXConstructExpr>(stripCasts(cce->getArg(1)))) {
-                                if (innerCce->getNumArgs() >= 1) {
+                            const Expr* arg1 = stripCasts(cce->getArg(1));
+                            if (const auto* fce = dyn_cast_or_null<CXXFunctionalCastExpr>(arg1)) {
+                                arg1 = stripCasts(fce->getSubExpr());
+                            }
+                            if (const auto* innerCce = dyn_cast_or_null<CXXConstructExpr>(arg1)) {
+                                if (innerCce->getNumArgs() >= 1 && isIntegerLike(innerCce->getArg(0)->getType())) {
                                     if (auto innerSz = evalExpr(innerCce->getArg(0), bb)) {
                                         bb.stmts.push_back(Stmt{loc, AssignLinearStmt{fn_.containerGhosts[id].innerLenVar, *innerSz}});
                                     }
@@ -1347,14 +1376,17 @@ private:
                         return;
                     }
                 }
-                // Copy/init from another container directly
-                VarId otherC = extractContainerVar(stripped);
-                if (otherC != kInvalidVar && fn_.containerGhosts.count(otherC)) {
-                    ContainerModel::emitConstruct(fn_, bb, loc, id, std::nullopt, true, otherC);
-                    return;
-                }
             }
-            ContainerModel::emitConstruct(fn_, bb, loc, id, LinExpr(0));
+            // Copy/init from another container directly
+            VarId otherC = extractContainerVar(stripped);
+            if (otherC != kInvalidVar && fn_.containerGhosts.count(otherC)) {
+                ContainerModel::emitConstruct(fn_, bb, loc, id, std::nullopt, true, otherC);
+                return;
+            }
+            // Any other non-default initializer (e.g., returned from a function call, iterator range, etc.):
+            // evaluate for side effects and soundly leave size as unknown [0, +inf]!
+            evalExpr(init, bb);
+            ContainerModel::emitConstruct(fn_, bb, loc, id, std::nullopt);
             return;
         }
 

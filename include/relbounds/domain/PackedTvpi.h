@@ -12,7 +12,7 @@ namespace relbounds {
 // each running an independent TvpiDomain to keep planar closure fast on large functions.
 class PackedTvpi : public AbstractDomain {
 public:
-    static constexpr size_t kMaxClusterSize = 24;
+    static constexpr size_t kMaxClusterSize = 14;
 
     PackedTvpi() = default;
 
@@ -57,7 +57,8 @@ public:
 
     // Helpers for ReducedProduct
     void refineInterval(VarId v, const Interval& iv);
-    void addPairConstraint(VarId u, VarId v, Int128 a, Int128 b, Int128 c);
+    void addPairConstraint(VarId u, VarId v, Int128 a, Int128 b, Int128 c, bool closeNow = true);
+    void closeAll();
     PlanarPoly getPairPoly(VarId u, VarId v) const;
     std::vector<VarId> activeVars() const;
     void tightenWithCongruences(const std::unordered_map<VarId, std::pair<uint64_t, int64_t>>& congs);
