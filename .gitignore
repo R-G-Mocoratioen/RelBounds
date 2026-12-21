@@ -4,8 +4,6 @@ cmake-build-*/
 *.a
 *.so
 *.dot
-*.svg
-*.png
 *.sarif
 compile_commands.json
 .cache/
