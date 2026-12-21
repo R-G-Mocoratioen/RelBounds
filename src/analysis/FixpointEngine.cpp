@@ -320,12 +320,19 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
         }
         if (bodyStart == kInvalidBlock || !cur || cur->isBottom()) continue;
 
+        // Track the deterministic loop-body path & step of any unit-step induction variable
+        std::vector<BlockId> detPath;
+        bool reachesBackEdge = false;
+        std::unordered_map<VarId, int64_t> stepDelta;
+        std::unordered_set<VarId> nonUnitModified;
+
         // Follow deterministic single-feasible-successor chain within this loop body
         std::unordered_set<BlockId> seen = {hdr};
         BlockId b = bodyStart;
         int steps = 0;
         while (b != kInvalidBlock && !seen.count(b) && steps < 16 && !cur->isBottom()) {
             seen.insert(b);
+            detPath.push_back(b);
             ++steps;
             const BasicBlock& bb = fn.blocks[b];
             for (const auto& st : bb.stmts) {
@@ -337,6 +344,22 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
                     } else {
                         it->second->joinWith(*cur);
                     }
+                } else if (const auto* a = std::get_if<AssignLinearStmt>(&st.payload)) {
+                    if (a->expr.terms.size() == 1 && a->expr.terms[0].first == a->dst &&
+                        a->expr.terms[0].second == 1) {
+                        stepDelta[a->dst] += a->expr.constant;
+                    } else {
+                        nonUnitModified.insert(a->dst);
+                    }
+                } else if (const auto* bn = std::get_if<AssignBinaryStmt>(&st.payload)) {
+                    nonUnitModified.insert(bn->dst);
+                } else if (const auto* rn = std::get_if<AssignRangeStmt>(&st.payload)) {
+                    nonUnitModified.insert(rn->dst);
+                } else if (const auto* call = std::get_if<CallStmt>(&st.payload)) {
+                    if (call->retDst != kInvalidVar) nonUnitModified.insert(call->retDst);
+                    for (const auto& arg : call->args) {
+                        if (arg.isRef && arg.callerVar != kInvalidVar) nonUnitModified.insert(arg.callerVar);
+                    }
                 }
                 applyStmt(*cur, st, fn, callTransfer);
             }
@@ -346,18 +369,118 @@ FunctionAnalysisResult FixpointEngine::analyze(const IRFunction& fn,
             BlockId nextB = kInvalidBlock;
             std::unique_ptr<AbstractDomain> nextSt;
             int feasibleCount = 0;
+            bool hitBackEdge = false;
             for (const auto& e : bb.succs) {
                 auto cand = cur->clone();
                 if (e.guard) cand->assume(*e.guard);
                 if (!cand->isBottom()) {
                     ++feasibleCount;
-                    nextB = e.isBackEdge ? kInvalidBlock : e.target;
+                    if (e.isBackEdge && e.target == hdr) {
+                        hitBackEdge = true;
+                        nextB = kInvalidBlock;
+                    } else {
+                        nextB = e.target;
+                    }
                     nextSt = std::move(cand);
                 }
             }
-            if (feasibleCount != 1 || nextB == kInvalidBlock) break;
+            if (feasibleCount != 1) break;
+            if (hitBackEdge) {
+                reachesBackEdge = true;
+                break;
+            }
+            if (nextB == kInvalidBlock) break;
             b = nextB;
             cur = std::move(nextSt);
+        }
+
+        // Sound Unit-Step Final-Iteration Must-Reach (Discrete Intermediate Value Theorem):
+        // If the loop body is a deterministic single path back to `hdr` updating `iv` by exact +1/-1,
+        // and the continuation guard is `iv <= U` (for +1) or `iv >= L` (for -1) with `U`/`L`
+        // loop-invariant, and the converged pre-header strictly entails `iv_0 <= U` (or `iv_0 >= L`),
+        // then the loop MUST execute a final iteration with `iv == U` (or `iv == L`).
+        if (reachesBackEdge && !detPath.empty() && result.blockEntryStates[hdr] &&
+            !result.blockEntryStates[hdr]->isBottom()) {
+            const CFGEdge* bodyEdge = nullptr;
+            for (const auto& e : fn.blocks[hdr].succs) {
+                if (e.isTrueBranch && !e.isBackEdge && e.target == bodyStart && e.guard) {
+                    bodyEdge = &e;
+                    break;
+                }
+            }
+            if (bodyEdge) {
+                // Normalize guard `expr <= 0` (for LE/LT) or `-expr <= 0` (for GE/GT)
+                LinExpr leqExpr;
+                bool validBoundGuard = false;
+                if (bodyEdge->guard->op == CmpOp::LE) {
+                    leqExpr = bodyEdge->guard->expr;
+                    validBoundGuard = true;
+                } else if (bodyEdge->guard->op == CmpOp::LT) {
+                    leqExpr = bodyEdge->guard->expr + LinExpr(1);
+                    validBoundGuard = true;
+                } else if (bodyEdge->guard->op == CmpOp::GE) {
+                    leqExpr = -bodyEdge->guard->expr;
+                    validBoundGuard = true;
+                } else if (bodyEdge->guard->op == CmpOp::GT) {
+                    leqExpr = -bodyEdge->guard->expr + LinExpr(1);
+                    validBoundGuard = true;
+                }
+                if (validBoundGuard) {
+                    // Check if preSt strictly entails `leqExpr <= 0` (loop MUST enter!)
+                    auto preNeg = preSt->clone();
+                    preNeg->assume(Condition{leqExpr, CmpOp::GT, std::nullopt});
+                    bool mustEnter = preNeg->isBottom();
+
+                    // Find unique unit-step induction variable in leqExpr whose coeff matches step sign
+                    VarId indVar = kInvalidVar;
+                    bool allOtherInv = true;
+                    for (const auto& [v, coeff] : leqExpr.terms) {
+                        bool isNonUnit = nonUnitModified.count(v) > 0;
+                        auto sit = stepDelta.find(v);
+                        if (!isNonUnit && sit != stepDelta.end() && sit->second != 0) {
+                            // Need coeff == +1 with delta == +1 (iv <= U) OR coeff == -1 with delta == -1 (-iv <= -L)
+                            if (indVar == kInvalidVar &&
+                                ((coeff == 1 && sit->second == 1) || (coeff == -1 && sit->second == -1))) {
+                                indVar = v;
+                            } else {
+                                allOtherInv = false;
+                                break;
+                            }
+                        } else if (isNonUnit) {
+                            allOtherInv = false;
+                            break;
+                        }
+                    }
+
+                    if (mustEnter && indVar != kInvalidVar && allOtherInv) {
+                        // Construct exact final-iteration state: converged header state with `leqExpr == 0`!
+                        auto finalSt = result.blockEntryStates[hdr]->clone();
+                        for (const auto& st : fn.blocks[hdr].stmts) {
+                            if (finalSt->isBottom()) break;
+                            applyStmt(*finalSt, st, fn, callTransfer);
+                        }
+                        finalSt->assume(Condition{leqExpr, CmpOp::EQ, std::nullopt});
+                        if (!finalSt->isBottom()) {
+                            for (BlockId db : detPath) {
+                                if (finalSt->isBottom()) break;
+                                for (const auto& st : fn.blocks[db].stmts) {
+                                    if (finalSt->isBottom()) break;
+                                    if (const auto* chk = std::get_if<CheckBoundsStmt>(&st.payload)) {
+                                        // Only replace firstReachCheckStates if final-iteration check is definitely OOB!
+                                        auto testSafe = finalSt->clone();
+                                        testSafe->assume(Condition{chk->indexExpr, CmpOp::GE, std::nullopt});
+                                        testSafe->assume(Condition{chk->indexExpr - chk->lengthExpr, CmpOp::LT, std::nullopt});
+                                        if (testSafe->isBottom()) {
+                                            result.firstReachCheckStates[chk->checkId] = finalSt->clone();
+                                        }
+                                    }
+                                    applyStmt(*finalSt, st, fn, callTransfer);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

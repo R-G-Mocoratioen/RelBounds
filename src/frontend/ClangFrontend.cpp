@@ -194,6 +194,9 @@ private:
     std::unordered_map<VarId, Condition> boolVarCond_;
     // Track pointer/container aliasing (simple local `auto& ref = v;` or `p = arr;`)
     std::unordered_map<VarId, VarId> aliasTarget_;
+    // Track variables captured by reference by local lambda closures (`auto dfs = [&](...)`)
+    std::unordered_map<VarId, std::vector<VarId>> lambdaRefCaptures_;
+    std::unordered_set<VarId> lambdaHasDefaultRefCapture_;
     int tempCounter_ = 0;
 
     VarId makeTemp(const std::string& prefix = "_t") {
@@ -268,16 +271,29 @@ private:
                                            false, false, ck, id);
                 if (innerFixedLen) fn_.vars[g.innerLenVar].fixedLength = innerFixedLen;
             }
-            // For global/file-scope constant arrays (not initialized via local DeclStmt),
-            // emit their known compile-time lengths at function entry!
-            if (const auto* varD = dyn_cast<VarDecl>(vd); varD && !varD->isLocalVarDeclOrParm()) {
+            // For global/file-scope variables or class member fields (not initialized via local DeclStmt),
+            // emit their known compile-time lengths or non-negative size invariants at function entry!
+            bool isField = isa<FieldDecl>(vd);
+            const auto* varD = dyn_cast<VarDecl>(vd);
+            if (isField || (varD && !varD->isLocalVarDeclOrParm())) {
                 BasicBlock& entryBB = fn_.blocks[fn_.entryBlock];
                 SourceLoc dloc = makeSourceLoc(sm_, lo_, vd->getLocation());
-                if (g.lenVar != kInvalidVar && fixedLen) {
-                    entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.lenVar, LinExpr(*fixedLen)}});
+                if (g.lenVar != kInvalidVar) {
+                    if (fixedLen) {
+                        entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.lenVar, LinExpr(*fixedLen)}});
+                    } else {
+                        entryBB.stmts.push_back(Stmt{dloc, AssumeStmt{Condition{LinExpr::var(g.lenVar), CmpOp::GE, std::nullopt}}});
+                    }
                 }
-                if (g.innerLenVar != kInvalidVar && innerFixedLen) {
-                    entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.innerLenVar, LinExpr(*innerFixedLen)}});
+                if (g.sizeVar != kInvalidVar) {
+                    entryBB.stmts.push_back(Stmt{dloc, AssumeStmt{Condition{LinExpr::var(g.sizeVar), CmpOp::GE, std::nullopt}}});
+                }
+                if (g.innerLenVar != kInvalidVar) {
+                    if (innerFixedLen) {
+                        entryBB.stmts.push_back(Stmt{dloc, AssignLinearStmt{g.innerLenVar, LinExpr(*innerFixedLen)}});
+                    } else {
+                        entryBB.stmts.push_back(Stmt{dloc, AssumeStmt{Condition{LinExpr::var(g.innerLenVar), CmpOp::GE, std::nullopt}}});
+                    }
                 }
             }
         }
@@ -462,7 +478,71 @@ private:
                 return resolveAlias(id);
             }
         }
+        // Member field access on `this` (`this->heavy`, `child`, `power`, etc.)
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (isa<CXXThisExpr>(stripCasts(me->getBase()))) {
+                if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+                    return resolveAlias(getOrRegisterDecl(fd));
+                }
+            }
+        }
         return kInvalidVar;
+    }
+
+    // Soundly havoc variables captured by reference when a lambda closure is invoked
+    void havocLambdaRefCaptures(const std::vector<VarId>& caps, bool defaultRefCapture,
+                                BasicBlock& bb, const SourceLoc& loc) {
+        std::unordered_set<VarId> targets(caps.begin(), caps.end());
+        if (defaultRefCapture) {
+            // If lambda has `[&]` and generic body might capture additional locals,
+            // include all currently registered non-const local variables/containers!
+            for (const auto& [vd, vid] : declToVar_) {
+                if (const auto* varD = dyn_cast<VarDecl>(vd)) {
+                    if (varD->isLocalVarDeclOrParm() && !varD->getType().getNonReferenceType().isConstQualified()) {
+                        targets.insert(resolveAlias(vid));
+                    }
+                }
+            }
+        }
+        for (VarId v : targets) {
+            auto git = fn_.containerGhosts.find(v);
+            if (git != fn_.containerGhosts.end()) {
+                if (git->second.sizeVar != kInvalidVar) {
+                    bb.stmts.push_back(Stmt{loc, AssignRangeStmt{git->second.sizeVar, 0, std::nullopt}});
+                    invalidateAuxDependingOn(git->second.sizeVar, bb, loc);
+                }
+                if (git->second.capVar != kInvalidVar) {
+                    bb.stmts.push_back(Stmt{loc, AssignRangeStmt{git->second.capVar, 0, std::nullopt}});
+                }
+                if (git->second.innerLenVar != kInvalidVar && !fn_.vars[git->second.innerLenVar].fixedLength) {
+                    bb.stmts.push_back(Stmt{loc, AssignRangeStmt{git->second.innerLenVar, 0, std::nullopt}});
+                }
+                git->second.sawReserveWithoutResize = false;
+            } else if (v >= 0 && static_cast<size_t>(v) < fn_.vars.size() &&
+                       fn_.vars[v].kind == VarKind::Local &&
+                       fn_.vars[v].containerKind == ContainerKind::None) {
+                std::optional<int64_t> minV = fn_.vars[v].isUnsigned ? std::optional<int64_t>(0) : std::nullopt;
+                std::optional<int64_t> maxV = fn_.vars[v].isBool ? std::optional<int64_t>(1) : std::nullopt;
+                bb.stmts.push_back(Stmt{loc, AssignRangeStmt{v, minV, maxV}});
+                invalidateAuxDependingOn(v, bb, loc);
+            }
+        }
+    }
+
+    const LambdaExpr* findLambdaExpr(const Expr* e) {
+        while (e) {
+            e = stripCasts(e);
+            if (!e) return nullptr;
+            if (const auto* le = dyn_cast<LambdaExpr>(e)) return le;
+            if (const auto* cce = dyn_cast<CXXConstructExpr>(e)) {
+                if (cce->getNumArgs() == 1) {
+                    e = cce->getArg(0);
+                    continue;
+                }
+            }
+            break;
+        }
+        return nullptr;
     }
 
     // Evaluate a Clang Expr into a RelIR LinExpr, emitting statements & bounds checks as needed
@@ -495,6 +575,17 @@ private:
             !isa<CXXOperatorCallExpr>(e) && !isa<CallExpr>(e) &&
             e->EvaluateAsInt(evalRes, ctx_)) {
             return LinExpr(evalRes.Val.getInt().getSExtValue());
+        }
+
+        // Member field read on `this` (`this->n`, `this->cap`, etc.)
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (isa<CXXThisExpr>(stripCasts(me->getBase()))) {
+                if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+                    if (isIntegerLike(fd->getType())) {
+                        return LinExpr::var(resolveAlias(getOrRegisterDecl(fd)));
+                    }
+                }
+            }
         }
 
         // Variable reference
@@ -930,6 +1021,35 @@ private:
             return std::nullopt;
         }
 
+        // Lambda closure invocation (`dfs(dfs, 0)` or `[&]() { ... }()`)
+        if (oce->getOperator() == OO_Call && oce->getNumArgs() >= 1) {
+            for (unsigned i = 1; i < oce->getNumArgs(); ++i) evalExpr(oce->getArg(i), bb);
+            const Expr* calleeObj = stripCasts(oce->getArg(0));
+            if (const LambdaExpr* le = findLambdaExpr(calleeObj)) {
+                std::vector<VarId> caps;
+                for (const auto& cap : le->captures()) {
+                    if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
+                        if (const auto* cvd = dyn_cast_or_null<ValueDecl>(cap.getCapturedVar())) {
+                            caps.push_back(resolveAlias(getOrRegisterDecl(cvd)));
+                        }
+                    }
+                }
+                havocLambdaRefCaptures(caps, le->getCaptureDefault() == LCD_ByRef, bb, loc);
+            } else {
+                VarId closureVar = extractContainerVar(calleeObj);
+                if (closureVar != kInvalidVar) {
+                    auto it = lambdaRefCaptures_.find(closureVar);
+                    bool defRef = lambdaHasDefaultRefCapture_.count(closureVar) > 0;
+                    if (it != lambdaRefCaptures_.end() || defRef) {
+                        static const std::vector<VarId> kEmpty;
+                        havocLambdaRefCaptures(it != lambdaRefCaptures_.end() ? it->second : kEmpty,
+                                               defRef, bb, loc);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
         // Evaluate arguments for any nested side effects / checks
         for (unsigned i = 0; i < oce->getNumArgs(); ++i) evalExpr(oce->getArg(i), bb);
         return std::nullopt;
@@ -1144,7 +1264,8 @@ private:
             const Expr* arg = ce->getArg(i);
             CallArgBinding binding;
             if (i < callee->getNumParams()) {
-                binding.isRef = callee->getParamDecl(i)->getType()->isReferenceType();
+                QualType pt = callee->getParamDecl(i)->getType();
+                binding.isRef = pt->isReferenceType() && !pt.getNonReferenceType().isConstQualified();
             }
             VarId cvar = extractContainerVar(arg);
             if (cvar != kInvalidVar) {
@@ -1285,6 +1406,23 @@ private:
             VarId target = extractContainerVar(init);
             if (target != kInvalidVar) {
                 aliasTarget_[id] = target;
+                return;
+            }
+        }
+
+        // Lambda closure variable (`auto dfs = [&](...) { ... };`): record all by-ref captures!
+        if (init) {
+            if (const LambdaExpr* le = findLambdaExpr(init)) {
+                std::vector<VarId> caps;
+                for (const auto& cap : le->captures()) {
+                    if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
+                        if (const auto* cvd = dyn_cast_or_null<ValueDecl>(cap.getCapturedVar())) {
+                            caps.push_back(resolveAlias(getOrRegisterDecl(cvd)));
+                        }
+                    }
+                }
+                if (!caps.empty()) lambdaRefCaptures_[id] = std::move(caps);
+                if (le->getCaptureDefault() == LCD_ByRef) lambdaHasDefaultRefCapture_.insert(id);
                 return;
             }
         }

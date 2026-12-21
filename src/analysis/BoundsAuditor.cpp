@@ -95,10 +95,13 @@ AuditReport BoundsAuditor::audit(const IRProgram& prog, const ProgramAnalysisRes
                         anyDefiniteOob = true;
                         Interval idxIv = frit->second->evalExpr(chk->indexExpr);
                         Interval lenIv = frit->second->evalExpr(chk->lengthExpr);
+                        Interval diffIv = frit->second->evalExpr(chk->indexExpr - chk->lengthExpr);
                         if (idxIv.hi <= Bound::finite(-1)) {
-                            bestDetail = "index is definitely negative (" + idxIv.str() + ") on first reachable execution";
+                            bestDetail = "index is definitely negative (" + idxIv.str() + ") on a must-execute loop iteration";
                         } else if (lenIv.isConstant() && *lenIv.asConstant() == 0) {
                             bestDetail = "container size is 0 while index is " + idxIv.str();
+                        } else if (diffIv.lo >= Bound::finite(0)) {
+                            bestDetail = "index - length is definitely >= " + diffIv.lo.str() + " on a must-execute loop iteration";
                         } else {
                             bestDetail = "index " + idxIv.str() + " definitely exceeds length " + lenIv.str();
                         }
@@ -179,14 +182,21 @@ AuditReport BoundsAuditor::audit(const IRProgram& prog, const ProgramAnalysisRes
                     }
                 }
 
-                if (chk->kind != CheckKind::ExplicitGuard) {
-                    ++report.totalAccessChecks;
-                    switch (f.verdict) {
-                        case Verdict::ProvedSafe: ++report.provedSafeCount; break;
-                        case Verdict::ProvedOOB: ++report.provedOobCount; break;
-                        case Verdict::PotentialOOB: ++report.potentialOobCount; break;
-                        case Verdict::Unproven: ++report.unprovenCount; break;
+                if (chk->kind == CheckKind::ExplicitGuard) {
+                    // Explicit `if (idx < v.size())` guards are NOT memory accesses;
+                    // only emit a finding if the guard is provably redundant!
+                    if (f.redundancy == RedundancyStatus::RedundantCheck) {
+                        report.findings.push_back(std::move(f));
                     }
+                    continue;
+                }
+
+                ++report.totalAccessChecks;
+                switch (f.verdict) {
+                    case Verdict::ProvedSafe: ++report.provedSafeCount; break;
+                    case Verdict::ProvedOOB: ++report.provedOobCount; break;
+                    case Verdict::PotentialOOB: ++report.potentialOobCount; break;
+                    case Verdict::Unproven: ++report.unprovenCount; break;
                 }
 
                 report.findings.push_back(std::move(f));
